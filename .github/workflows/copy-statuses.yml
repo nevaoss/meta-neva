@@ -1,0 +1,118 @@
+name: copy-statuses
+
+# Keeps the build and test statuses of a PR when its head gets a new SHA
+# without a code change, i.e. the new head has the same tree as the commit
+# the results were verified on (e.g. a reworded commit message or a re-push
+# of the same content), so that the Jenkins jobs do not have to run again.
+#
+# - On a push to a PR (synchronize), the statuses of the previous head are
+#   copied to the new head if both have the same tree.
+# - Run by hand, the statuses of one PR head are copied to another PR head
+#   with the same tree.
+#
+# See nevaoss/ci tools/copy-statuses.py for the rules.
+
+on:
+  pull_request:
+    types: [synchronize]
+  workflow_dispatch:
+    inputs:
+      SourcePullRequest:
+        description: "Source Pull Request number (verified)"
+        required: true
+        type: string
+      TargetPullRequest:
+        description: "Target Pull Request number"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: copy-statuses-${{ inputs.TargetPullRequest || github.event.number }}
+  cancel-in-progress: true
+
+jobs:
+  copy-statuses:
+    name: copy-statuses
+    # Statuses cannot be posted on PRs from forks.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate PR numbers
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          SOURCE_PR: ${{ inputs.SourcePullRequest }}
+          TARGET_PR: ${{ inputs.TargetPullRequest }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "${SOURCE_PR}" =~ ^[0-9]+$ || ! "${TARGET_PR}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Wrong input in the Pull Request fields"
+            exit 1
+          fi
+
+      # A push that changes the code is the usual case, so it ends here
+      # without an error.
+      - name: Compare trees of the previous and the new PR head
+        id: trees
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          tree_of() {
+            gh api "repos/${GITHUB_REPOSITORY}/git/commits/$1" --jq .tree.sha
+          }
+
+          before_tree=$(tree_of "${BEFORE}")
+          after_tree=$(tree_of "${AFTER}")
+          echo "Previous head ${BEFORE::7}: tree ${before_tree::7}"
+          echo "New head ${AFTER::7}: tree ${after_tree::7}"
+          if [[ "${before_tree}" == "${after_tree}" ]]; then
+            echo "same=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Code changed; the statuses are not copied."
+            echo "same=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Check out CI repository
+        if: github.event_name == 'workflow_dispatch' || steps.trees.outputs.same == 'true'
+        uses: actions/checkout@v6
+        with:
+          repository: nevaoss/ci
+          ref: main
+          persist-credentials: false
+
+      - name: Copy statuses from the source PR head
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_PR: ${{ inputs.SourcePullRequest }}
+          TARGET_PR: ${{ inputs.TargetPullRequest }}
+        run: python3 ./tools/copy-statuses.py
+
+      # The previous head may have no successful result yet (e.g. no Jenkins
+      # job was run on it). The script then stops with an error, which is
+      # shown on the run without failing the PR checks.
+      - name: Copy statuses from the previous PR head
+        if: steps.trees.outputs.same == 'true'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.event.before }}
+          TARGET_PR: ${{ github.event.number }}
+        run: python3 ./tools/copy-statuses.py
